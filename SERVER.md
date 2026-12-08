@@ -34,6 +34,8 @@ All paths require HTTP Basic authentication, including playlists and segment dow
 
 FFmpeg publishes the segment by renaming `.ts.tmp` to `.ts` on the same filesystem, then atomically replaces the live playlist. Only the six latest segments are listed there. The target segment length is four seconds, but boundaries depend on camera keyframes. An EOF or failure triggers a retry after three seconds; socket I/O has a 15-second timeout. The last playlist may remain available during an outage and does not prove the camera is online. Each reconnect writes a new session without overwriting earlier footage.
 
+The cold tier converts analyzed segments older than one hour to smaller H.264 MP4 files (default 720p maximum, 8 fps, 180 kb/s target). Archive listings and downloads include MP4. Reports survive the conversion. The raw video is kept if compression or validation fails. Configure with `CAMVAULT_COLD_HEIGHT`, `CAMVAULT_COLD_FPS`, and `CAMVAULT_COLD_KBPS`.
+
 Retention runs at startup and hourly. Segments older than 183 days by filesystem modification time are removed along with matching analytics sidecars. This is an age policy, not a capacity guarantee: monitor free bytes and inodes, account for the actual stream bitrate, and do not expect earlier automatic eviction when the disk fills.
 
 ## Verify without a camera

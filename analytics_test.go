@@ -10,6 +10,29 @@ import (
 	"time"
 )
 
+const testSession = "20261208T010203Z-7"
+
+func testArchive(t *testing.T, root string) string {
+	t.Helper()
+	d := filepath.Join(root, "archive", testSession)
+	if err := os.MkdirAll(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+func eachAnalytics(run func(context.Context, string) (analyticsReport, error)) analyticsRunner {
+	return func(ctx context.Context, paths []string) ([]analyticsResult, error) {
+		var results []analyticsResult
+		for _, p := range paths {
+			r, e := run(ctx, p)
+			if e != nil {
+				return results, e
+			}
+			results = append(results, analyticsResult{Path: p, Report: r})
+		}
+		return results, nil
+	}
+}
 func TestAnalyticsPositive(t *testing.T) {
 	fixture := os.Getenv("CAMVAULT_TEST_TS")
 	if fixture == "" {
@@ -19,16 +42,17 @@ func TestAnalyticsPositive(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	dir := t.TempDir()
-	if e = os.WriteFile(filepath.Join(dir, "positive.ts"), b, 0600); e != nil {
+	root := t.TempDir()
+	dir := testArchive(t, root)
+	if e = os.WriteFile(filepath.Join(dir, "000000001.ts"), b, 0600); e != nil {
 		t.Fatal(e)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	done := make(chan struct{})
-	go func() { analyticsLoop(ctx, dir); close(done) }()
+	go func() { analyticsLoop(ctx, root); close(done) }()
 	for ctx.Err() == nil {
-		b, e = os.ReadFile(filepath.Join(dir, "positive.json"))
+		b, e = os.ReadFile(filepath.Join(dir, "000000001.json"))
 		if e == nil {
 			break
 		}
@@ -59,42 +83,43 @@ func TestAnalyticsPositive(t *testing.T) {
 }
 
 func TestAnalyticsConcurrentScansPublishOnce(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "a.ts")
+	root := t.TempDir()
+	dir := testArchive(t, root)
+	p := filepath.Join(dir, "000000001.ts")
 	if err := os.WriteFile(p, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		analyticsScan(context.Background(), dir, func(context.Context, string) (analyticsReport, error) {
+		analyticsScan(context.Background(), root, eachAnalytics(func(context.Context, string) (analyticsReport, error) {
 			close(started)
 			<-release
-			return analyticsReport{1, []analyticsEvent{}}, nil
-		})
+			return analyticsReport{Samples: 1, Events: []analyticsEvent{}, DurationSeconds: 1}, nil
+		}))
 	}()
 	<-started
-	analyticsScan(context.Background(), dir, func(context.Context, string) (analyticsReport, error) {
+	analyticsScan(context.Background(), root, eachAnalytics(func(context.Context, string) (analyticsReport, error) {
 		t.Error("duplicate inference")
 		return analyticsReport{}, errors.New("duplicate")
-	})
-	if _, err := os.Stat(filepath.Join(dir, "a.json")); !os.IsNotExist(err) {
+	}))
+	if _, err := os.Stat(filepath.Join(dir, "000000001.json")); !os.IsNotExist(err) {
 		t.Error("in-progress result visible")
 	}
 	close(release)
 	<-done
-	if _, err := os.Stat(filepath.Join(dir, "a.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "000000001.json")); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestAnalyticsRetriesThenSkipsCompleted(t *testing.T) {
 	root := t.TempDir()
-	dir := filepath.Join(root, "camera", "date")
+	dir := testArchive(t, root)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	seg := filepath.Join(dir, "a.ts")
+	seg := filepath.Join(dir, "000000001.ts")
 	for _, p := range []string{seg, seg + ".part"} {
 		if err := os.WriteFile(p, []byte("fixture"), 0600); err != nil {
 			t.Fatal(err)
@@ -109,15 +134,15 @@ func TestAnalyticsRetriesThenSkipsCompleted(t *testing.T) {
 		if calls == 1 {
 			return analyticsReport{}, errors.New("offline")
 		}
-		return analyticsReport{Samples: 1, Events: []analyticsEvent{}}, nil
+		return analyticsReport{DurationSeconds: 1, Samples: 1, Events: []analyticsEvent{}}, nil
 	}
-	side := filepath.Join(dir, "a.json")
-	analyticsScan(context.Background(), root, run)
+	side := filepath.Join(dir, "000000001.json")
+	analyticsScan(context.Background(), root, eachAnalytics(run))
 	if _, err := os.Stat(side); !os.IsNotExist(err) {
 		t.Fatal("failed run published result")
 	}
-	analyticsScan(context.Background(), root, run)
-	analyticsScan(context.Background(), root, run)
+	analyticsScan(context.Background(), root, eachAnalytics(run))
+	analyticsScan(context.Background(), root, eachAnalytics(run))
 	if calls != 2 {
 		t.Fatalf("calls=%d", calls)
 	}

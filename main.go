@@ -23,6 +23,7 @@ import (
 )
 
 var sessionName = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9]+$`)
+var archiveMediaName = regexp.MustCompile(`^[0-9]{9,}\.(ts|mp4)$`)
 var segmentName = regexp.MustCompile(`^[0-9]{9,}\.ts$`)
 
 func newHandler(dataDir, password string) http.Handler {
@@ -49,19 +50,25 @@ func newHandler(dataDir, password string) http.Handler {
 		case len(parts) == 4 && parts[1] == "events" && sessionName.MatchString(parts[2]) && strings.HasSuffix(parts[3], ".json") && segmentName.MatchString(strings.TrimSuffix(parts[3], ".json")+".ts"):
 			name = "archive/" + parts[2] + "/" + parts[3]
 			mime = "application/json"
+		case r.URL.Path == "/timeline":
+			serveTimeline(w, r, dataDir)
+			return
 		case r.URL.Path == "/live.m3u8":
 			name = "live.m3u8"
 			mime = "application/vnd.apple.mpegurl"
 		case r.URL.Path == "/archive/":
 			name = "archive"
 			listing = sessionName
-		case len(parts) == 4 && parts[1] == "archive" && sessionName.MatchString(parts[2]) && (parts[3] == "" || segmentName.MatchString(parts[3])):
+		case len(parts) == 4 && parts[1] == "archive" && sessionName.MatchString(parts[2]) && (parts[3] == "" || archiveMediaName.MatchString(parts[3])):
 			name = "archive/" + parts[2]
 			if parts[3] == "" {
-				listing = segmentName
+				listing = archiveMediaName
 			} else {
 				name += "/" + parts[3]
 				mime = "video/mp2t"
+				if strings.HasSuffix(name, ".mp4") {
+					mime = "video/mp4"
+				}
 			}
 		default:
 			http.NotFound(w, r)
@@ -88,7 +95,7 @@ func newHandler(dataDir, password string) http.Handler {
 			for {
 				entries, err := f.ReadDir(256)
 				for _, entry := range entries {
-					if listing.MatchString(entry.Name()) && ((listing == sessionName && entry.IsDir()) || (listing == segmentName && entry.Type().IsRegular())) {
+					if listing.MatchString(entry.Name()) && ((listing == sessionName && entry.IsDir()) || (listing == archiveMediaName && entry.Type().IsRegular())) {
 						b, _ := json.Marshal(entry.Name())
 						if _, e := io.WriteString(w, sep+string(b)); e != nil {
 							return
@@ -131,12 +138,18 @@ func recordOnce(ctx context.Context, dataDir string, input []string) error {
 	return cmd.Run() // FFmpeg diagnostics can contain the camera password.
 }
 
-func prune(root string, now time.Time) error {
+func prune(root string, now time.Time) error { return pruneIndexed(root, now, nil) }
+func pruneIndexed(root string, now time.Time, hot map[string]time.Time) error {
 	archive := filepath.Join(root, "archive")
-	sessions, err := os.ReadDir(archive)
+	archiveDir, err := os.OpenFile(archive, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if os.IsNotExist(err) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	defer archiveDir.Close()
+	sessions, err := archiveDir.ReadDir(-1)
 	if err != nil {
 		return err
 	}
@@ -146,11 +159,11 @@ func prune(root string, now time.Time) error {
 			continue
 		}
 		dir := filepath.Join(archive, session.Name())
-		f, e := os.Open(dir)
+		f, e := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 		if e != nil {
 			return e
 		}
-		e = pruneSession(f, dir, cutoff)
+		e = pruneSession(f, dir, cutoff, hot)
 		f.Close()
 		if e != nil {
 			return e
@@ -161,12 +174,19 @@ func prune(root string, now time.Time) error {
 	}
 	return nil
 }
-func pruneSession(f *os.File, dir string, cutoff time.Time) error {
+func pruneSession(f *os.File, dir string, cutoff time.Time, hot map[string]time.Time) error {
 	for {
 		entries, err := f.ReadDir(256)
 		for _, en := range entries {
 			n := en.Name()
-			if !en.Type().IsRegular() || !(segmentName.MatchString(n) || segmentName.MatchString(strings.TrimSuffix(n, ".tmp")) || strings.HasSuffix(n, ".json") && segmentName.MatchString(strings.TrimSuffix(n, ".json")+".ts")) {
+			// Only this serial maintenance worker owns cold temporaries. Any found during the walk survived an interrupted encode.
+			if en.Type().IsRegular() && coldTempName.MatchString(n) {
+				if e := os.Remove(filepath.Join(dir, n)); e != nil && !os.IsNotExist(e) {
+					return e
+				}
+				continue
+			}
+			if !en.Type().IsRegular() || !(archiveMediaName.MatchString(n) || segmentName.MatchString(strings.TrimSuffix(n, ".tmp")) || strings.HasSuffix(n, ".json") && segmentName.MatchString(strings.TrimSuffix(n, ".json")+".ts")) {
 				continue
 			}
 			st, e := en.Info()
@@ -177,16 +197,13 @@ func pruneSession(f *os.File, dir string, cutoff time.Time) error {
 				return e
 			}
 			if !st.ModTime().Before(cutoff) {
+				if hot != nil && segmentName.MatchString(n) {
+					hot[filepath.Join(dir, n)] = st.ModTime()
+				}
 				continue
 			}
-			p := filepath.Join(dir, n)
-			if e = os.Remove(p); e != nil && !os.IsNotExist(e) {
+			if e = expireArchiveFile(filepath.Join(dir, n)); e != nil {
 				return e
-			}
-			if segmentName.MatchString(n) {
-				if e = os.Remove(strings.TrimSuffix(p, ".ts") + ".json"); e != nil && !os.IsNotExist(e) {
-					return e
-				}
 			}
 		}
 		if errors.Is(err, io.EOF) {
@@ -251,6 +268,10 @@ func serve(ctx context.Context, c config) error {
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return errors.New("cannot lock DATA_DIR; use one recorder per directory")
 	}
+	cold, err := coldSettings()
+	if err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", c.addr)
 	if err != nil {
 		return err
@@ -265,21 +286,8 @@ func serve(ctx context.Context, c config) error {
 			return recordOnce(ctx, dataDir, []string{"-rtsp_transport", "tcp", "-timeout", "15000000", "-i", c.source})
 		})
 	})
-	wg.Go(func() {
-		t := time.NewTicker(time.Hour)
-		defer t.Stop()
-		for ctx.Err() == nil {
-			if err := prune(dataDir, time.Now()); err != nil {
-				log.Printf("retention: %v", err)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-		}
-	})
-	go analyticsLoop(ctx, dataDir)
+	wg.Go(func() { coldLoop(ctx, dataDir, cold) })
+	wg.Go(func() { analyticsLoop(ctx, dataDir) })
 	srv := &http.Server{Handler: newHandler(dataDir, c.password), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, WriteTimeout: 2 * time.Minute}
 	done := make(chan struct{})
 	go func() { <-ctx.Done(); srv.Close(); close(done) }()

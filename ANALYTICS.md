@@ -1,6 +1,6 @@
 # Segment analytics (Linux)
 
-The recorder must write to a temporary name such as `clip.ts.part`, then rename to `clip.ts` only after closing the complete segment. The scanner treats **every regular `*.ts` beneath `dataDir` as final**. Keep the tree trusted. `analyticsLoop(ctx, dataDir)` scans immediately, then hourly, one segment at a time; it does not follow directory symlinks. No database or message queue is needed. The worker runs locally; video is never sent to the model provider.
+The recorder must write to a temporary name such as `clip.ts.part`, then rename to `clip.ts` only after closing the complete segment. The scanner treats **every regular `*.ts` beneath `dataDir` as final**. Keep the tree trusted. `analyticsLoop(ctx, dataDir)` scans immediately, then every 30 minutes, processing pending segments in batches of up to 32; it does not follow directory symlinks. No database or message queue is needed. The worker runs locally; video is never sent to the model provider.
 
 ## Install
 
@@ -17,6 +17,8 @@ curl -fLSs "$base/deploy.prototxt" -o deploy.prototxt
 curl -fLSs "$base/mobilenet_iter_73000.caffemodel" -o mobilenet_iter_73000.caffemodel
 printf '%s\n' '2d180f723b3109e21f8287f6b3c691390d07b60eed998327cd3259ffa0e50608  deploy.prototxt' '52eed8be80522c152a17fb56740de705b79881bde1a167e0e747310523685fc7  mobilenet_iter_73000.caffemodel' | sha256sum -c -
 ```
+
+Reports also include `duration_seconds` and UTC `started_at`: playlist program date/time when available, otherwise an approximation from file modification time minus media duration. See [timeline queries](TIMELINE.md) for per-object appearance and duration.
 
 ## Read events
 

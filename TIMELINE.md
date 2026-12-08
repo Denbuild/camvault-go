@@ -1,0 +1,17 @@
+# Camera timeline
+
+`GET /timeline?from=<RFC3339>&to=<RFC3339>` uses the recorder's existing HTTP Basic authentication (`camera`). Use HTTPS through your trusted proxy. Supply both bounds exactly once; the interval is `[from,to)` and must be positive and no longer than 24 hours. UTC `Z`, explicit offsets (URL-encode `+` as `%2B`), and fractional seconds are accepted. Invalid ranges return `400`; missing credentials return `401` before any archive access. `HEAD` returns no body.
+
+Example response for a three-second query:
+
+```json
+{"from":"2026-01-01T10:00:00Z","to":"2026-01-01T10:00:03Z","tracks":[{"class":"car","start":"2026-01-01T10:00:00Z","end":"2026-01-01T10:00:02Z","duration_seconds":2}],"complete":false,"gaps":[{"start":"2026-01-01T10:00:02Z","end":"2026-01-01T10:00:03Z"}]}
+```
+
+Each entry is one **estimated appearance**, not a persistent identity. Each one-second detector sample covers `[started_at + sample, started_at + sample + 1s)`, clipped to the segment duration and the request. Start/end are UTC; duration is the union of the track's observed sample intervals in seconds. Simultaneous objects have separate entries; their durations can overlap. Querying in separate windows clips tracks independently. There is no face recognition, biometric matching, license-plate lookup, or cross-session identification.
+
+Tracking compares normalized boxes only within the same class (`person` or `car`). Highest intersection-over-union pairs (minimum 0.30) match first, each previous and current box at most once. An unmatched detection starts a track. A missed sample ends it. Consecutive numbered segments in one recorder session may continue a track across files or analytics batch/half-hour boundaries. Up to 100 ms of timestamp jitter is allowed at a seam, but uncovered time is still reported as a gap and does not increase duration. A larger discontinuity, missing sequence number, unreadable report, or recorder reconnect splits tracks. Fast movement, occlusion, and crossing paths can split tracks or swap associations. Sampling and approximate camera timestamps do not establish exact arrival or departure times.
+
+**Coverage is not detection.** `gaps` is the part of the requested interval without usable samples. A missing, pending, expired, malformed or legacy untimed sidecar does not establish absence. An analyzed sample with no boxes covers time but produces no track; this means *not detected*, not *not present*. `complete` means the entire interval has sample coverage, not that every object was detected. A missing archive yields one gap for the entire request; an unreadable archive directory returns `500`.
+
+The handler reads regular `archive/<recorder-session>/<numeric-segment>.json` files only; it does not open or require `.ts` files. Retaining a sibling report after media moves to cold storage preserves its timeline. It lists the relevant session directories, including the session active at `from`, and sorts their numeric sidecar names. For the recorder's chronological segment sequence it binary-searches report end times, then reads through the query end. A malformed probe falls back to forward scanning from the last safe lower bound. Directory enumeration is proportional to the names in selected sessions; this is not a full retention-tree walk or a persistent time index. Bounds for malformed input are 8 MiB per sidecar, 24 hours/86,400 samples per segment and 256 boxes per sample; reports exceeding these limits do not establish coverage.
